@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Serverless Image Transcoding Pipeline"
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: "img-pipeline"
+    Description: "Name prefix for all resources"
+
+  LayerBucket:
+    Type: String
+    Description: "S3 bucket containing the Sharp layer zip"
+
+  LayerKey:
+    Type: String
+    Default: "sharp-layer.zip"
+    Description: "S3 key for the Sharp layer zip"
+
+  LambdaCodeBucket:
+    Type: String
+    Description: "S3 bucket containing the Lambda function code"
+
+  LambdaCodeKey:
+    Type: String
+    Default: "image-processor.zip"
+    Description: "S3 key for the Lambda function code zip"
+
+Resources:
+  # Sharp Layer
+  SharpLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub "${ProjectName}-sharp-layer"
+      Description: "Sharp image processing library"
+      Content:
+        S3Bucket: !Ref LayerBucket
+        S3Key: !Ref LayerKey
+      CompatibleRuntimes:
+        - nodejs18.x
+
+  # Lambda Execution Role (must be created first)
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${ProjectName}-raw-${AWS::AccountId}/*"
+                  - !Sub "arn:aws:s3:::${ProjectName}-processed-${AWS::AccountId}/*"
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-metadata"
+
+  # DynamoDB Table
+  ImageMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-metadata"
+      AttributeDefinitions:
+        - AttributeName: imageId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: imageId
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  # Lambda Function - now uses external code
+  ImageProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-processor"
+      Runtime: nodejs18.x
+      Handler: index.handler
+      Timeout: 300
+      MemorySize: 1024
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Layers:
+        - !Ref SharpLayer
+      Environment:
+        Variables:
+          PROCESSED_BUCKET: !Sub "${ProjectName}-processed-${AWS::AccountId}"
+          METADATA_TABLE: !Ref ImageMetadataTable
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+
+  # Lambda Permission for S3 (created after Lambda function)
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ImageProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${ProjectName}-raw-${AWS::AccountId}"
+
+  # S3 Buckets (created after Lambda permission)
+  RawImagesBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaInvokePermission
+    Properties:
+      BucketName: !Sub "${ProjectName}-raw-${AWS::AccountId}"
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Function: !GetAtt ImageProcessorFunction.Arn
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+
+  ProcessedImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-processed-${AWS::AccountId}"
+
+  # Origin Access Control for CloudFront
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Bucket Policy for ProcessedImagesBucket - Allow CloudFront OAC access
+  ProcessedImagesBucketPolicy:
+    Type: AWS::S3::BucketPolicy  
+    Properties:
+      Bucket: !Ref ProcessedImagesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipal
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: "s3:GetObject"
+            Resource: !Sub "arn:aws:s3:::${ProcessedImagesBucket}/*"
+            Condition:
+              StringEquals:
+                "AWS:SourceArn": !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${ImageCDN}"
+
+  # CloudFront Distribution
+  ImageCDN:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName} Image CDN"
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+          DefaultTTL: 86400 # 1 day
+          MaxTTL: 31536000 # 1 year
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt ProcessedImagesBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+            OriginAccessControlId: !Ref OriginAccessControl
+        PriceClass: PriceClass_100 # Use only North America and Europe
+
+Outputs:
+  RawImagesBucket:
+    Description: "Upload images to this bucket"
+    Value: !Ref RawImagesBucket
+
+  ProcessedImagesBucket:
+    Description: "Processed images stored here"
+    Value: !Ref ProcessedImagesBucket
+
+  CloudFrontURL:
+    Description: "CDN URL for accessing processed images"
+    Value: !Sub "https://${ImageCDN.DomainName}"
+
+  DynamoDBTable:
+    Description: "Metadata table"
+    Value: !Ref ImageMetadataTable
+
+  TestCommand:
+    Description: "Command to test the pipeline"
+    Value: !Sub "aws s3 cp test-image.jpg s3://${RawImagesBucket}/"

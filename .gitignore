@@ -1,0 +1,79 @@
+# Build artifacts
+build/
+dist/
+*.zip
+
+# AWS deployment files
+deployment-params.json
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Environment files
+.env
+.env.local
+.env.production
+.env.test
+
+# AWS credentials and config
+.aws/
+aws-credentials.json
+
+# CloudFormation outputs
+cloudformation-outputs.json
+
+# Logs
+logs/
+*.log
+*.log.*
+
+# Temporary files
+tmp/
+temp/
+.tmp/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Claude Code
+.claude/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Testing
+coverage/
+.nyc_output/
+.jest/
+
+# Lambda deployment packages
+*.zip
+lambda-layer/*.zip
+
+# Terraform (if used)
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Python (if any Python scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Backup files
+*.bak
+*.backup
